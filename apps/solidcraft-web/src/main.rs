@@ -29,11 +29,11 @@ mod web {
     const LOADING_ID: &str = "solidcraft_loading";
     const DEPTH_BITS: u8 = 24;
 
-    /// The loading animation (assets/styles/web/loading-logo.svg) takes about this long, counted
-    /// from the page's start, to settle into the finished mark. The app doesn't land before it has.
-    const LOADING_MIN_MS: f64 = 9500.0;
+    /// The loading animation (assets/styles/web/loading-logo.svg) settles into the finished mark
+    /// about 3.2 s after the page starts; this adds a short hold. The app doesn't land before it.
+    const LOADING_MIN_MS: f64 = 3600.0;
     /// The fade from the loading screen into the app.
-    const LOADING_FADE_MS: i32 = 350;
+    const LOADING_FADE_MS: i32 = 300;
 
     /// Take the loading screen away once the animation has played to the finished mark: wait out
     /// what is left of `LOADING_MIN_MS`, fade it, then remove it.
