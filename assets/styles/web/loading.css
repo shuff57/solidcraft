@@ -2,3 +2,5 @@
     #solidcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     #solidcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       color: #4a5060; font: 14px system-ui, sans-serif; pointer-events: none; }
+    #solidcraft_loading img { width: min(60vmin, 360px); height: auto; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
