@@ -575,3 +575,262 @@ fn seed_33_display_plan_and_measure_agree() {
         assert!((planned - measured).abs() < 2e-5 * measured, "{}: planned {planned}, measured {measured}", b.name);
     }
 }
+
+/// Robustness seed 73: a D-shaped block, a fillet, a box joined on the round wall, then a shell
+/// opened at the box's underside. With the open face left on its plane the shell built, and
+/// measuring the result recursed in the tessellator without end (66 GB). A body with curved
+/// faces keeps the old refusal; the run must end in seconds with the shell refused.
+#[test]
+fn shell_open_underside_on_a_round_wall_ends() {
+    let mut s = Session::default();
+    let steps = [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[0, 0], [45.0, 0], [45.0, 25.0], [0, 25.0]]})),
+        ("sketch.arc.three_point", json!({"end": [0, 0], "start": [0, 25.0], "through": [-10.0, 12.5]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 27.5})),
+        ("solid.fillet", json!({"edges": [[-9.999999999999998, 12.5, 0.0], [45.0, 0.0, 13.75]], "radius": 3.0})),
+        ("solid.box", json!({"corner": [-10.0, 0.0, 12.5], "height": 12.5, "length": 10.0, "operation": "join", "width": 15.0})),
+    ];
+    for (c, p) in &steps {
+        let _ = s.execute(c, p);
+    }
+    let t = std::time::Instant::now();
+    let r = s.execute("solid.shell", &json!({"faces": [[-9.917910263100657, 14.166666666666636, 12.500000000009761]], "thickness": 1.5}));
+    let measured: Vec<f64> = s.model.state().bodies.iter().filter_map(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume).collect();
+    assert!(t.elapsed().as_secs() < 60, "took {:?}", t.elapsed());
+    assert!(r.is_err(), "the shell was expected to be refused: {measured:?}");
+}
+
+/// Robustness seed 48: a profile with a hole, a box joined on its top, shelled open at the top.
+/// The box's wall runs down to the open face (cavity worked out by hand: 7141.39 before the cut
+/// box; the shell once cut the wall away to the internal margin and gave 7044.77).
+#[test]
+fn shell_open_top_with_a_box_on_it_keeps_the_wall() {
+    let mut s = Session::default();
+    let steps = [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[0, 0], [32.5, 0], [32.5, 32.5], [0, 32.5]]})),
+        ("sketch.arc.three_point", json!({"end": [0, 0], "start": [0, 32.5], "through": [-12.5, 16.25]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 22.5})),
+        ("solid.hole", json!({"depth": 15.0, "diameter": 4.0, "position": [16.25, 0.0, 11.25]})),
+        ("solid.pattern.circular", json!({"axis": "Z", "count": 2, "features": ["Hole1"]})),
+        ("solid.box", json!({"corner": [-7.5, 22.5, 22.500000000000004], "height": 20.0, "length": 5.0, "operation": "join", "width": 5.0})),
+        ("solid.shell", json!({"faces": [[11.821766724298977, 16.085624724957388, 22.499999999999996]], "thickness": 1.5})),
+        ("solid.box", json!({"corner": [-5.0, 32.5, 27.5], "height": 12.5, "length": 7.5, "operation": "cut", "width": 2.5})),
+    ];
+    for (c, p) in &steps {
+        s.execute(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    let v = volume(&mut s);
+    assert!((v - 7141.547).abs() < 0.05, "{v}");
+}
+
+/// Bodies where material stands on the opened face and the exact plane-offset path does not
+/// apply (a round face beside it, a torus, a pad lower than the shell is thick): the shell says
+/// so instead of returning a part with the boss cut short (these gave -1.7% to -5.5% before).
+/// Case scripts are lists of solid commands; the shell is the last one.
+fn shell_script(cmds: &str) -> (Session, Result<serde_json::Value, String>) {
+    let steps: Value = serde_json::from_str(cmds).unwrap_or_default();
+    let list = steps.as_array().cloned().unwrap_or_default();
+    let mut s = Session::default();
+    let mut last = Ok(json!(null));
+    for st in &list {
+        let (c, p) = (st["command"].as_str().unwrap_or(""), &st["params"]);
+        last = s.execute(c, p).map_err(|e| e.to_string());
+        if c != "solid.shell" {
+            assert!(last.is_ok(), "{c}: {last:?}");
+        }
+    }
+    (s, last)
+}
+
+#[test]
+fn shell_with_material_on_the_open_face_is_refused_where_not_exact() {
+    for (name, cmds) in [
+        (
+            "n10-round-boss-r4",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":4,"height":6,"base":[16,11,5],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "n11-cyl-pocket-floor",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":8,"height":4,"base":[0,0,2],"body_name":"p1"}},{"command":"solid.combine","params":{"target":"b1","tools":["p1"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[0,0,2]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "n8b-pad-0.5",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":10,"width":10,"height":0.5,"center":[15,10,5.25],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+        ),
+    ] {
+        let (_, r) = shell_script(cmds);
+        let e = r.expect_err(name);
+        assert!(e.contains("not supported yet"), "{name}: {e}");
+    }
+}
+
+#[test]
+fn shell_with_material_on_the_open_face_keeps_the_exact_cases() {
+    for (name, cmds, want, tol) in [
+        (
+            "n6-rounded-plate-edge-boss",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.fillet","params":{"edges":[[20,15,0],[-20,15,0],[20,-15,0],[-20,-15,0]],"radius":3,"body":"b1"}},{"command":"solid.box","params":{"length":10,"width":10,"height":8,"center":[15,0,9],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[-5,8,5]],"thickness":1,"body":"b1"}}]"#,
+            2729.646,
+            0.00001,
+        ),
+        (
+            "n9-boss-with-hole",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":10,"width":10,"height":8,"center":[15,10,9],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.cylinder","params":{"radius":2,"height":30,"base":[15,10,-10],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+            3002.195,
+            0.00001,
+        ),
+        (
+            "n6b-rounded-plate-control",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.fillet","params":{"edges":[[20,15,0],[-20,15,0],[20,-15,0],[-20,-15,0]],"radius":3,"body":"b1"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+            2377.646,
+            0.0001,
+        ),
+        (
+            "n19-step-boss",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":20,"width":30,"height":10,"center":[-10,0,10],"body_name":"a2"}},{"command":"solid.combine","params":{"target":"b1","tools":["a2"],"operation":"join"}},{"command":"solid.box","params":{"length":10,"width":10,"height":8,"center":[15,10,9],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[10,-5,5]],"thickness":1,"body":"b1"}}]"#,
+            4240.0,
+            1e-06,
+        ),
+        (
+            "n5-L-open-boss",
+            r#"[{"command":"solid.box","params":{"length":60,"width":20,"height":20,"center":[30,10,10],"body_name":"b1"}},{"command":"solid.box","params":{"length":20,"width":20,"height":20,"center":[10,30,10],"body_name":"a2"}},{"command":"solid.combine","params":{"target":"b1","tools":["a2"],"operation":"join"}},{"command":"solid.box","params":{"length":8,"width":8,"height":6,"center":[4,4,23],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[10,10,20]],"thickness":1,"body":"b1"}}]"#,
+            5528.0,
+            1e-06,
+        ),
+        (
+            "n2-two-bosses",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":10,"width":10,"height":8,"center":[15,10,9],"body_name":"b2"}},{"command":"solid.box","params":{"length":10,"width":10,"height":8,"center":[-15,-10,9],"body_name":"b3"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.combine","params":{"target":"b1","tools":["b3"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+            3128.0,
+            1e-06,
+        ),
+    ] {
+        let (mut s, r) = shell_script(cmds);
+        assert!(r.is_ok(), "{name}: {r:?}");
+        let v = volume(&mut s);
+        assert!((v - want).abs() < tol * want, "{name}: {v} vs {want}");
+    }
+}
+
+/// Bodies that were reported as wrong and are right (checked against closed forms): shelling a
+/// counterbored plate (open top or bottom), a box joined on a cylinder wall with the cylinder's
+/// top open (cavity = cylinder r14 x 29 + the box's inner part outside it, 3760.854). Pinned so
+/// that a later change cannot "fix" them. (A boss touching the open face at a single vertex was
+/// pinned here too, as 2720; it is now refused, see `shell_of_pieces_that_touch_at_a_point_is_refused`.)
+#[test]
+fn shell_bodies_that_are_exact_stay_exact() {
+    for (name, cmds, want, tol) in [
+        (
+            "counterbore plate, open top: 2424 + 65 pi",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":2,"height":20,"base":[-8,-6,-10],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.cylinder","params":{"radius":4,"height":3,"base":[-8,-6,3],"body_name":"h2"}},{"command":"solid.combine","params":{"target":"b1","tools":["h2"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[0,8,5]],"thickness":1,"body":"b1"}}]"#,
+            2424.0 + 65.0 * std::f64::consts::PI,
+            1e-5,
+        ),
+        (
+            "counterbore plate, open bottom: 2424 + 49 pi",
+            r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":2,"height":20,"base":[-8,-6,-10],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.cylinder","params":{"radius":4,"height":3,"base":[-8,-6,3],"body_name":"h2"}},{"command":"solid.combine","params":{"target":"b1","tools":["h2"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[0,8,-5]],"thickness":1,"body":"b1"}}]"#,
+            2424.0 + 49.0 * std::f64::consts::PI,
+            1e-5,
+        ),
+        (
+            "n17b box joined on a cylinder wall, cylinder top open: outer - cylinder cavity - box cavity, integrated",
+            r#"[{"command":"solid.cylinder","params":{"radius":15,"height":30,"base":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":14,"width":10,"height":10,"center":[19,0,15],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[0,0,30]],"thickness":1,"body":"b1"}}]"#,
+            3760.8537,
+            1e-5,
+        ),
+    ] {
+        let (mut s, r) = shell_script(cmds);
+        assert!(r.is_ok(), "{name}: {r:?}");
+        let v = volume(&mut s);
+        assert!((v - want).abs() < tol * want, "{name}: {v} vs {want}");
+    }
+}
+
+/// Material between two faces of the part thinner than twice the shell: the offsets cross (a floor
+/// under a hole or pocket, the wall between pockets, a countersink near a wall) and the cut used to
+/// come out wrong (+0.8% .. +13% for floors between t and 2t, -3% for a countersink; plane-offset
+/// oracle in docs/spikes/solidcraft-referee/phase7). Now refused in a plain sentence, with the
+/// controls at exactly twice the thickness and above built.
+#[test]
+fn shell_refuses_material_thinner_than_twice_the_shell() {
+    for (name, cmds) in [
+        (
+            "blind from top r2 d=8.5 t=1",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":2,"height":9.5,"base":[3,2,1.5],"axis":[0,0,1],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "floor slot3 d=8.8 t=1",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.box","params":{"length":3,"width":16,"height":8.8,"center":[0,0,5.6],"body_name":"s"}},{"command":"solid.combine","params":{"target":"b1","tools":["s"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "floor pocket10x8 d=8.8 t=1",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.box","params":{"length":10,"width":8,"height":8.8,"center":[0,0,5.6],"body_name":"s"}},{"command":"solid.combine","params":{"target":"b1","tools":["s"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "floor pocket10x8 d=6 t=2.5",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.box","params":{"length":10,"width":8,"height":6,"center":[0,0,7],"body_name":"s"}},{"command":"solid.combine","params":{"target":"b1","tools":["s"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":2.5,"body":"b1"}}]"#,
+        ),
+        (
+            "opposed blind holes web=1.5 t=1",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":2,"height":6,"base":[3,2,5],"axis":[0,0,1],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.cylinder","params":{"radius":2,"height":4.5,"base":[3,2,-1],"axis":[0,0,1],"body_name":"h2"}},{"command":"solid.combine","params":{"target":"b1","tools":["h2"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+        ),
+        (
+            "csink top D=10 t=2.5 c=3,2",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.hole","params":{"position":[3,2,10],"diameter":4,"type":"countersink","cs_diameter":10}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":2.5,"body":"b1"}}]"#,
+        ),
+        (
+            "csink top D=18 t=1",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.hole","params":{"position":[3,2,10],"diameter":4,"type":"countersink","cs_diameter":18}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+        ),
+    ] {
+        let (_, r) = shell_script(cmds);
+        let e = r.expect_err(name);
+        assert!(e.contains("too thin for a") || e.contains("kernel cannot build"), "{name}: {e}");
+        for internal in ["boolean", "fallback", "offset:", "coincident"] {
+            assert!(!e.contains(internal), "{name}: {e}");
+        }
+    }
+}
+
+#[test]
+fn shell_builds_material_at_twice_the_shell_and_more() {
+    for (name, cmds, want, tol) in [
+        (
+            "blind from top r2 d=8 t=1 (floor 2.0)",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.cylinder","params":{"radius":2,"height":9,"base":[3,2,2],"axis":[0,0,1],"body_name":"h1"}},{"command":"solid.combine","params":{"target":"b1","tools":["h1"],"operation":"cut"}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+            1656.0 + 49.0 * std::f64::consts::PI,
+            2e-4,
+        ),
+        (
+            "csink top D=10 t=2 (oracle 3474.865)",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.hole","params":{"position":[3,2,10],"diameter":4,"type":"countersink","cs_diameter":10}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":2,"body":"b1"}}]"#,
+            3474.865,
+            1e-3,
+        ),
+        (
+            "csink top D=8 t=1 (oracle 1821.104)",
+            r#"[{"command":"solid.box","params":{"length":30,"width":24,"height":10,"center":[0,0,5],"body_name":"b1"}},{"command":"solid.hole","params":{"position":[3,2,10],"diameter":4,"type":"countersink","cs_diameter":8}},{"command":"solid.shell","params":{"faces":[[-14,-11,10]],"thickness":1,"body":"b1"}}]"#,
+            1821.104,
+            5e-4,
+        ),
+    ] {
+        let (mut s, r) = shell_script(cmds);
+        assert!(r.is_ok(), "{name}: {r:?}");
+        let v = volume(&mut s);
+        assert!((v - want).abs() < tol * want, "{name}: {v} vs {want}");
+    }
+}
+
+/// Two pieces that meet only at a point (a boss on a plate's corner): the shell hollowed the boss
+/// closed and built 2720; the contact has no side that is wall, so it is refused.
+#[test]
+fn shell_of_pieces_that_touch_at_a_point_is_refused() {
+    let (_, r) = shell_script(
+        r#"[{"command":"solid.box","params":{"length":40,"width":30,"height":10,"center":[0,0,0],"body_name":"b1"}},{"command":"solid.box","params":{"length":8,"width":8,"height":8,"center":[24,19,9],"body_name":"b2"}},{"command":"solid.combine","params":{"target":"b1","tools":["b2"],"operation":"join"}},{"command":"solid.shell","params":{"faces":[[0,0,5]],"thickness":1,"body":"b1"}}]"#,
+    );
+    let e = r.expect_err("n7");
+    assert!(e.contains("meet only at a point"), "{e}");
+}
